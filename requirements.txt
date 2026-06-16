@@ -1,0 +1,11 @@
+pyaccsharedmemory
+confluent-kafka
+kafka-python
+pgcli
+sqlalchemy
+psycopg2-binary
+fastapi
+uvicorn
+pandas
+matplotlib
+numpy

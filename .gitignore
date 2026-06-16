@@ -1,0 +1,42 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache/build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Local environment/config files
+.env
+.env.*
+!.env.example
+
+# Jupyter local state
+.ipynb_checkpoints/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Generated report exports
+PROJECT_REPORT.pdf
+*.pdf
+
+# Local data exports
+*.csv
+
+# Docker/local runtime data
+docker-data/
+postgres-data/
+grafana-data/
+pgadmin-data/
+kafka-data/
