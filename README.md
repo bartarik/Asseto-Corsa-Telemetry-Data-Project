@@ -18,26 +18,9 @@ Primary objectives:
 
 ## 2. End-to-End Architecture
 
-The current data flow is:
+Architecture diagram:
 
-```text
-Assetto Corsa Competizione
-        |
-        | ACC shared memory
-        v
-Python producer package
-        |
-        | Kafka topics: acc_samples, acc_laps
-        v
-Kafka broker
-        |
-        | Python consumer package
-        v
-PostgreSQL
-        |
-        v
-Grafana / pgAdmin / SQL / notebooks
-```
+![ACC Telemetry Pipeline Overview](docs/images/architecture-overview.png)
 
 The runtime roles are:
 
@@ -50,10 +33,6 @@ The runtime roles are:
 | PostgreSQL | Stores high-frequency samples and lap summaries |
 | Grafana | Visualizes driving traces and session summaries |
 | pgAdmin / SQL | Database inspection and ad hoc analysis |
-
-Architecture diagram:
-
-![ACC Telemetry Pipeline Overview](docs/images/architecture-overview.png)
 
 ## 3. Producer
 
@@ -262,6 +241,7 @@ The consumer is responsible for reading Kafka topics and writing records to Post
 | `consumer/sink.py` | Entrypoint. Imports and runs `consumer.runner.main`. Supports direct script execution. |
 | `consumer/runner.py` | Kafka consumer loop, message decoding, topic routing, validation, batching, timed flush, shutdown cleanup. |
 | `consumer/db.py` | PostgreSQL DSN, SQL insert statements, row mapping, database connection, batch flush functions. |
+| `consumer/track_estimator.py` | Live g-force track estimator. Adds estimated track coordinates to sample payloads before database insertion. |
 
 This compact structure keeps the loop separate from the large SQL statements and row mapping logic.
 
@@ -279,6 +259,17 @@ Consumer constants are currently defined directly in `consumer/runner.py` and `c
 | `SAMPLES_BATCH_MAX_WAIT_S` | `1.0` | Max seconds before sample time-based flush |
 | `LAPS_BATCH_SIZE` | `20` | Max lap rows before size-based flush |
 | `LAPS_BATCH_MAX_WAIT_S` | `2.0` | Max seconds before lap time-based flush |
+
+Track-estimator environment variables are read by `consumer/track_estimator.py`:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TRACK_ESTIMATE_LAT_G_FIELD` | `g_force_x` | G-force channel used as lateral acceleration input |
+| `TRACK_ESTIMATE_LAT_G_SIGN` | `-1` | Sign correction for lateral g-force |
+| `TRACK_ESTIMATE_SMOOTH_WINDOW` | `15` | Rolling sample count used to smooth lateral g-force |
+| `TRACK_ESTIMATE_MIN_SPEED_KMH` | `5` | Minimum speed clamp to avoid unstable division at very low speed |
+| `TRACK_ESTIMATE_MIRROR_X` | `0` | Set to `1` to mirror estimated x coordinates |
+| `TRACK_ESTIMATE_MIRROR_Y` | `0` | Set to `1` to mirror estimated y coordinates |
 
 The consumer uses `confluent_kafka.Consumer` with:
 
@@ -305,9 +296,10 @@ The consumer loop does the following:
 4. Remove NUL characters from nested strings.
 5. Route by topic name.
 6. Validate the minimum required fields.
-7. Convert payloads into PostgreSQL row tuples.
-8. Flush rows when size thresholds are reached.
-9. Flush remaining rows during shutdown.
+7. Enrich sample payloads with live estimated track coordinates.
+8. Convert payloads into PostgreSQL row tuples.
+9. Flush rows when size thresholds are reached.
+10. Flush remaining rows during shutdown.
 
 Topic routing:
 
@@ -340,35 +332,6 @@ flush at 20 rows OR after 2.0 seconds
 ```
 
 At the default 20 Hz sample rate, 200 samples would take about 10 seconds to accumulate. The 1-second timer is therefore the normal path during live driving, keeping dashboard latency low.
-
-### 5.5 Insert Mapping Notes
-
-`consumer/db.py` maps telemetry payloads into typed PostgreSQL columns and also stores the full payload as compact JSON in the `data` column.
-
-For samples:
-
-- `timestamp` is parsed into PostgreSQL `TIMESTAMPTZ` column `ts`.
-- `normalized_car_position` maps to `norm_pos`.
-- `car_position_distance` maps to `car_pos_m`, with fallback to `lap_distance_m`.
-- `track_length` maps to `track_length_m`.
-- `local_velocity_x/y/z` maps to `local_vel_x/y/z`.
-- Full sample payload is stored in `data`.
-
-The database schema contains `world_x`, `world_y`, and `world_z` columns. The producer creates those fields in the payload. The current consumer SQL does not explicitly insert those columns, so the values remain available in `data` and the explicit typed columns remain `NULL` unless the insert mapping is extended.
-
-For laps:
-
-- Context fields map directly from the lap summary.
-- Aggregate metrics map to typed columns.
-- Full lap summary is stored in `data`.
-
-`acc_laps` uses:
-
-```sql
-ON CONFLICT (session_id, lap) DO NOTHING
-```
-
-This prevents duplicate lap summary rows if the consumer restarts and replays Kafka messages.
 
 ## 6. Kafka Design and Setup
 
@@ -550,25 +513,6 @@ kafka:29092
 
 because it runs inside the Docker Compose network.
 
-### 7.3 Kafka Topic Initialization Container
-
-The `kafka-init-topics` service is a one-shot setup container. It waits for Kafka to become ready and then creates the topics if they do not already exist.
-
-Readiness check:
-
-```bash
-cub kafka-ready -b kafka:29092 1 40
-```
-
-Topic creation:
-
-```bash
-kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic acc_laps --partitions 1 --replication-factor 1
-kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic acc_samples --partitions 1 --replication-factor 1
-```
-
-Using `--if-not-exists` makes the command safe to run multiple times.
-
 ### 7.4 PostgreSQL Container
 
 PostgreSQL image:
@@ -681,6 +625,7 @@ Main column groups:
 | Driver input/state | `speed_kmh`, `rpm`, `gear`, `throttle`, `brake`, `clutch`, `steer_angle` |
 | Assists/pit | `tc_level`, `abs_level`, `pit_limiter_on`, `is_in_pit_lane`, `is_in_pit` |
 | Dynamics | `g_force_x`, `g_force_y`, `g_force_z`, `local_vel_x`, `local_vel_y`, `local_vel_z` |
+| Estimated track | `est_track_x`, `est_track_y`, `est_track_heading` |
 | Timing/fuel | `current_lap_time_ms`, `delta_lap_time_ms`, `fuel_level` |
 | Raw payload | `data JSONB NOT NULL` |
 
@@ -691,9 +636,10 @@ CREATE INDEX IF NOT EXISTS idx_acc_samples_ts ON acc_samples (ts);
 CREATE INDEX IF NOT EXISTS idx_acc_samples_session_ts_wall ON acc_samples (session_id, ts_wall);
 CREATE INDEX IF NOT EXISTS idx_acc_samples_session_lap_ts_wall ON acc_samples (session_id, lap, ts_wall);
 CREATE INDEX IF NOT EXISTS idx_acc_samples_ctx_ts ON acc_samples (player_name, track, car_model, session_type, ts);
+CREATE INDEX IF NOT EXISTS idx_acc_samples_est_track_session_lap ON acc_samples (session_id, lap, id) WHERE est_track_x IS NOT NULL AND est_track_y IS NOT NULL;
 ```
 
-These indexes support time-series queries, session filtering, lap filtering, and context filtering.
+These indexes support time-series queries, session filtering, lap filtering, context filtering, and Grafana XY plots of estimated track points.
 
 ### 8.2 `acc_laps`
 
@@ -741,17 +687,32 @@ Current dashboard focus:
 - Brake over distance.
 - Gear over distance.
 - RPM over distance.
+- Estimated track XY plot from `est_track_x` and `est_track_y`.
 - Last sessions overview.
 
 Distance-based dashboards are especially useful because they align driving behavior to track locations. This makes braking points, throttle application, apex speed, and exit speed easier to compare between laps.
 
-Example distance expression:
+The last sessions dashboard groups samples by `session_id` and shows recent session windows, sample counts, track, car, player, and session type.
+
+Estimated track panels use an `XY Chart` visualization. The live/in-progress panel should read raw estimated coordinates and should not force the line closed:
 
 ```sql
-COALESCE(car_pos_m, (data::jsonb->>'lap_distance_m')::double precision) AS distance_m
+SELECT
+  est_track_x AS x,
+  est_track_y AS y,
+  speed_kmh,
+  brake,
+  throttle,
+  car_pos_m AS distance_m
+FROM acc_samples
+WHERE session_id = '$session_id'
+  AND lap = $lap
+  AND est_track_x IS NOT NULL
+  AND est_track_y IS NOT NULL
+ORDER BY id;
 ```
 
-The last sessions dashboard groups samples by `session_id` and shows recent session windows, sample counts, track, car, player, and session type.
+For completed laps, use the drift-corrected query in `grafana/queries.sql`. It removes linear end-point drift and appends the first point again so the lap closes visually.
 
 Dashboard screenshots:
 
@@ -761,11 +722,18 @@ Dashboard screenshots:
 
 ![Last 3 sessions dashboard](docs/images/grafana-last-3-sessions.png.png)
 
-## 10. Track Plotting From G-Force in `plot.ipynb`
+## 10. Track Plotting From G-Force
 
-The track image in this project was produced from the notebook `plot.ipynb`. This notebook does not use ACC world coordinates to draw the circuit. Instead, it estimates the 2D track shape from telemetry by integrating speed and lateral g-force over time.
+Track plotting does not rely on ACC world coordinates. In the recorded Monza data, ACC coordinate fields can behave like along-track progress and lateral offset rather than a true top-down world map. The project therefore estimates a 2D track shape from speed and lateral g-force.
 
-The notebook reads a CSV file containing lap telemetry:
+The same integration approach is used in two places:
+
+- `consumer/track_estimator.py` computes live estimated coordinates and writes them into `acc_samples.est_track_x`, `acc_samples.est_track_y`, and `acc_samples.est_track_heading`.
+- `plot.ipynb` can reconstruct and drift-correct a lap offline from exported CSV data.
+
+The live consumer estimate is intentionally not drift-corrected while the lap is in progress, because the final lap endpoint is not known yet. Grafana can apply drift correction in SQL for completed laps.
+
+The track image in this project was produced from the notebook `plot.ipynb`. The notebook reads a CSV file containing lap telemetry:
 
 ```python
 df = pd.read_csv("lap_gforce_lambo.csv")
@@ -1030,65 +998,6 @@ plt.axis("equal")
 
 This forces equal scale on both axes. Without it, the circuit shape could be stretched or compressed visually.
 
-### 10.11 Track Colored by Speed
-
-The notebook also plots the estimated track as points colored by speed:
-
-```python
-sc = plt.scatter(x, y, c=df["speed_kmh"], s=8, cmap="turbo")
-plt.plot(x, y, alpha=0.25)
-plt.axis("equal")
-plt.colorbar(sc, label="Speed km/h")
-```
-
-Here:
-
-```text
-x, y = estimated track position
-c = speed_kmh
-s = 8 point size
-cmap = turbo color map
-```
-
-Mathematically, each plotted point is:
-
-```text
-P_i = (x_i, y_i, speed_i)
-```
-
-The visual color is assigned from speed:
-
-```text
-color_i = colormap(speed_kmh_i)
-```
-
-This makes high-speed and low-speed parts of the lap visible directly on the track shape.
-
-### 10.12 Track Colored by Brake
-
-The same method is used to color the estimated track by brake input:
-
-```python
-sc = plt.scatter(x, y, c=df["brake"], s=8, cmap="turbo")
-plt.plot(x, y, alpha=0.25)
-plt.axis("equal")
-plt.colorbar(sc, label="Brake")
-```
-
-Each point becomes:
-
-```text
-P_i = (x_i, y_i, brake_i)
-```
-
-The visual color is assigned from brake input:
-
-```text
-color_i = colormap(brake_i)
-```
-
-This makes braking zones visible on the estimated circuit. Strong braking areas appear with different colors than coasting or throttle zones.
-
 
 ### 10.14 Limitations of the G-Force Track Estimate
 
@@ -1152,6 +1061,12 @@ Start infrastructure:
 docker compose up -d
 ```
 
+If the database already existed before estimated track columns were added, apply the migration once:
+
+```powershell
+docker exec -i pgdatabase psql -U root -d acc_dashboard_database_new < postgres/add_estimated_track_columns.sql
+```
+
 Start ACC and enter a session where shared-memory telemetry is available.
 
 Run the producer:
@@ -1165,6 +1080,8 @@ Run the consumer in another terminal:
 ```powershell
 python consumer/sink.py
 ```
+
+The consumer also computes live estimated track coordinates. No separate live track estimator process is required.
 
 Open pgAdmin:
 

@@ -69,6 +69,11 @@ CREATE TABLE IF NOT EXISTS acc_samples (
   g_force_y     DOUBLE PRECISION,
   g_force_z     DOUBLE PRECISION,
 
+  -- live estimated track reconstruction from speed + g-force
+  est_track_x       DOUBLE PRECISION,
+  est_track_y       DOUBLE PRECISION,
+  est_track_heading DOUBLE PRECISION,
+
   local_vel_x   DOUBLE PRECISION,
   local_vel_y   DOUBLE PRECISION,
   local_vel_z   DOUBLE PRECISION,

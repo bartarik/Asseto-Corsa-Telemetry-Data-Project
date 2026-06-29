@@ -13,7 +13,6 @@ def session_ctx_key(sample: Dict[str, Any]) -> Tuple[Any, ...]:
         sample.get("car_model"),
         sample.get("player_name"),
         sample.get("session_type"),
-        sample.get("number_of_laps"),
     )
 
 
@@ -43,17 +42,44 @@ def detect_restart(prev: Dict[str, Any], cur: Dict[str, Any]) -> bool:
     cur_lap = safe_int(cur.get("lap", 0))
     prev_time = safe_int(prev.get("current_lap_time_ms", 0))
     cur_time = safe_int(cur.get("current_lap_time_ms", 0))
-    prev_dist = safe_float(prev.get("distance_traveled", 0.0))
-    cur_dist = safe_float(cur.get("distance_traveled", 0.0))
+    prev_dist = safe_float(prev.get("lap_distance_m", prev.get("car_position_distance", 0.0)))
+    cur_dist = safe_float(cur.get("lap_distance_m", cur.get("car_position_distance", 0.0)))
+    track_len = safe_float(cur.get("track_length", prev.get("track_length", 0.0)))
 
     if cur_lap < prev_lap:
         return True
+
+    crossed_start_finish = track_len > 1.0 and prev_dist > track_len * 0.85 and cur_dist < track_len * 0.15
+    if crossed_start_finish and cur_lap >= prev_lap:
+        return False
 
     time_backwards = (cur_time + 2000 < prev_time) and (cur_lap == prev_lap)
     dist_backwards = cur_dist + 50.0 < prev_dist
     in_pit = bool(cur.get("is_in_pit", False)) or bool(cur.get("is_in_pit_lane", False))
 
     return (time_backwards and dist_backwards) or (dist_backwards and in_pit) or (time_backwards and in_pit)
+
+
+def is_continuing_drive(prev: Dict[str, Any], cur: Dict[str, Any]) -> bool:
+    """Return true when telemetry resumes from the same running drive after a gap."""
+    prev_lap = safe_int(prev.get("lap", 0))
+    cur_lap = safe_int(cur.get("lap", 0))
+    prev_time = safe_int(prev.get("current_lap_time_ms", 0))
+    cur_time = safe_int(cur.get("current_lap_time_ms", 0))
+    prev_dist = safe_float(prev.get("lap_distance_m", prev.get("car_position_distance", 0.0)))
+    cur_dist = safe_float(cur.get("lap_distance_m", cur.get("car_position_distance", 0.0)))
+    track_len = safe_float(cur.get("track_length", 0.0))
+
+    if cur_lap < prev_lap:
+        return False
+    if cur_lap > prev_lap:
+        return True
+    if cur_time + 2000 < prev_time:
+        return False
+
+    if track_len > 1 and prev_dist > track_len * 0.85 and cur_dist < track_len * 0.15:
+        return True
+    return cur_dist + 50.0 >= prev_dist
 
 
 class DistanceAccumulator:

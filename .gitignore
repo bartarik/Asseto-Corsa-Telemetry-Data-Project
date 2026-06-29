@@ -40,3 +40,5 @@ postgres-data/
 grafana-data/
 pgadmin-data/
 kafka-data/
+
+*.pptx

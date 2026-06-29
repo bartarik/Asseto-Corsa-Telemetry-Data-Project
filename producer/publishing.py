@@ -15,7 +15,7 @@ def create_producer() -> Producer:
     conf = {
         "bootstrap.servers": KAFKA_BOOTSTRAP,
         "client.id": "acc_to_kafka",
-        "linger.ms": 25,
+        "linger.ms": 25,  # Wait up to 25ms before sending a batch of messages
         "batch.num.messages": 10000,
         "queue.buffering.max.messages": 200000,
     }

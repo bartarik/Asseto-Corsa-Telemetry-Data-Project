@@ -13,6 +13,7 @@ from producer.state import (
     LapAggregator,
     detect_data_gap,
     detect_restart,
+    is_continuing_drive,
     is_pause_sample,
     session_ctx_key,
 )
@@ -101,14 +102,17 @@ def main():
             paused_sample = bool(prev_sample and is_pause_sample(prev_sample, sample, jitter_ms=30))
             rotate_reason: Optional[str] = None
             if ctx != last_ctx and not paused_sample:
-                rotate_reason = "CONTEXT_CHANGED"
+                if prev_sample and is_continuing_drive(prev_sample, sample):
+                    sample["had_context_change"] = True
+                    last_ctx = ctx
+                else:
+                    rotate_reason = "CONTEXT_CHANGED"
             elif prev_sample and not paused_sample and detect_restart(prev_sample, sample):
                 rotate_reason = "RESTART_DETECTED"
             elif prev_sample and detect_data_gap(prev_sample, sample, gap_s=3.0):
                 if paused_sample:
                     sample["is_paused"] = True
-                else:
-                    rotate_reason = "DATA_GAP"
+                sample["had_data_gap"] = True
 
             if rotate_reason is not None:
                 rotate_session(rotate_reason, sample)

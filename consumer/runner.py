@@ -3,6 +3,7 @@ import time
 
 from confluent_kafka import Consumer, KafkaException
 from consumer.db import create_pg_conn, flush_laps, flush_samples, lap_row, sample_row
+from consumer.track_estimator import TrackEstimateState
 
 KAFKA_BOOTSTRAP = "localhost:9092"
 TOPICS = ["acc_samples", "acc_laps"]
@@ -59,7 +60,7 @@ def flush_due(cur, conn, sample_rows, lap_rows, now, last_samples_flush, last_la
     return last_samples_flush, last_laps_flush
 
 
-def handle_sample(payload, sample_rows):
+def handle_sample(payload, sample_rows, track_estimator):
     if "timestamp" not in payload:
         print("Bad sample payload (missing timestamp) - skipping")
         return False
@@ -67,6 +68,7 @@ def handle_sample(payload, sample_rows):
         print("WARN: sample missing session_id (producer not updated?)")
 
     try:
+        track_estimator.enrich(payload)
         sample_rows.append(sample_row(payload))
         return True
     except Exception as exc:
@@ -93,10 +95,11 @@ def main():
     cur = conn.cursor()
     sample_rows = []
     lap_rows = []
+    track_estimator = TrackEstimateState()
     last_samples_flush = time.time()
     last_laps_flush = time.time()
 
-    print("Starting Kafka -> Postgres sink (v3: session_id-based)...")
+    print("Starting Kafka -> Postgres sink (v3: session_id-based, with estimated track x/y)...")
 
     try:
         while True:
@@ -120,7 +123,7 @@ def main():
                 continue
 
             if topic == "acc_samples":
-                if handle_sample(payload, sample_rows) and len(sample_rows) >= SAMPLES_BATCH_SIZE:
+                if handle_sample(payload, sample_rows, track_estimator) and len(sample_rows) >= SAMPLES_BATCH_SIZE:
                     flush_samples(cur, conn, sample_rows)
                     sample_rows.clear()
                     last_samples_flush = now
